@@ -116,6 +116,22 @@ public interface OrderService {
      * @return true 表示本次真正完成了取消，false 表示订单此前已被取消
      */
     boolean cancelOrderAndRestoreStock(Long orderId, Orders cancelFields);
+
+    /**
+     * 延时消息发送失败时的本地补偿入口：直接取消订单并归还库存。
+     *
+     * <p>延时消息的发送与下单事务无法原子。发送抛异常、或 broker 回 nack 时，订单已经落库、
+     * 库存已经扣减，却没有消息来取消它 —— 订单会永久停在"待支付"、库存永久被占。
+     * 这里把"跨系统不一致"收敛成"本地可确定的一致性"。
+     *
+     * <p>为什么可以无条件补偿也不会错：{@link #cancelOrderAndRestoreStock} 内部用
+     * status in (1,2,3,4) 的条件更新做幂等。万一失败判断有误（消息其实已经进了 broker），
+     * 那条延时消息稍后到达时消费者会查到状态已是"已取消"，直接返回，不会二次归还库存。
+     *
+     * @param orderId 订单id
+     * @param reason  写入 cancel_reason 的取消原因
+     */
+    void compensateDelayMessageFailure(Long orderId, String reason);
 }
 
 

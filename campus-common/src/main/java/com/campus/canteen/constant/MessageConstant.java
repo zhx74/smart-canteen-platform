@@ -26,5 +26,6 @@ public class MessageConstant {
     public static final String ORDER_NOT_FOUND = "订单不存在";
     public static final String STOCK_NOT_ENOUGH = "菜品库存不足，下单失败";
     public static final String ORDER_SUBMIT_TOO_FREQUENT = "操作过于频繁，请稍后再试";
+    public static final String ORDER_SUBMIT_MQ_FAILED = "下单失败，消息队列不可用，请稍后重试";
 
 }

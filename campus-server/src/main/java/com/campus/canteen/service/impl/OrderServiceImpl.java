@@ -25,6 +25,7 @@ import com.campus.canteen.websocket.WebSocketServer;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -101,18 +102,51 @@ public class OrderServiceImpl implements OrderService {
             TransactionTemplate transactionTemplate = new TransactionTemplate(transactionManager);
             Orders order = transactionTemplate.execute(status -> doSubmitOrder(ordersSubmitDTO, userId));
 
-            // 事务提交后再发延时消息（15 分钟后检查是否支付），避免回滚了却仍发出超时取消消息
+            // 事务提交后再发延时消息（15 分钟后检查是否支付），避免回滚了却仍发出超时取消消息。
+            //
+            // 但"提交"和"发送"无法原子：一旦发送失败，订单已经落库、库存已经扣减，却没有延时消息
+            // 来取消它 —— 订单会永久停在"待支付"、库存永久被占，而且没有任何信号。所以发送侧补两层：
+            //   ① 发送直接抛异常   → 下面 catch 里立刻本地补偿；
+            //   ② 发送没报错但 broker 其实没收（nack）/ 路由不到队列 → 由 RabbitMQConfig 的
+            //      发布确认回调补偿。
+            // 两层都走 cancelOrderAndRestoreStock，它用 status in (1,2,3,4) 的条件更新做幂等：
+            // 万一失败判断有误（消息其实已经进了 broker），那条延时消息稍后到达时消费者会查到状态
+            // 已是"已取消"，直接返回，不会二次归还库存 —— 所以乐观补偿是安全的。
             long delayMillis = 15 * 60 * 1000;
-            rabbitTemplate.convertAndSend(
-                RabbitMQConfig.ORDER_DELAYED_EXCHANGE,
-                RabbitMQConfig.ORDER_DELAY_ROUTING_KEY,
-                order.getId(),
-                message -> {
-                    message.getMessageProperties().setDelay((int) delayMillis);
-                    return message;
-                }
-            );
+            try {
+                rabbitTemplate.convertAndSend(
+                    RabbitMQConfig.ORDER_DELAYED_EXCHANGE,
+                    RabbitMQConfig.ORDER_DELAY_ROUTING_KEY,
+                    order.getId(),
+                    message -> {
+                        message.getMessageProperties().setDelay((int) delayMillis);
+                        // 带在 header 上：消息路由不到队列被退回时，ReturnsCallback 才能定位到是哪一单
+                        message.getMessageProperties().setHeader("orderId", order.getId());
+                        return message;
+                    },
+                    // CorrelationData 带订单 ID：broker nack 时 ConfirmCallback 才能定位到是哪一单
+                    new CorrelationData(String.valueOf(order.getId()))
+                );
+            } catch (Exception e) {
+                log.error("延时消息发送异常，执行本地补偿（取消订单 + 归还库存），订单ID: {}", order.getId(), e);
+                compensateDelayMessageFailure(order.getId(), "延时消息发送失败，自动取消");
+                // 单子已被补偿取消，对用户如实报错，不假装下单成功
+                throw new OrderBusinessException(MessageConstant.ORDER_SUBMIT_MQ_FAILED);
+            }
             log.info("订单创建成功，订单ID: {}, 已发送延时消息", order.getId());
+
+            // 购物车到这一步才清空。
+            // 清购物车是"用户体验状态"，不是业务正确性（正确性由订单 + 库存保证），所以它不该和订单
+            // 绑在同一个事务里。放在"订单已提交 + 延时消息已发出"之后，好处是上面任何一步失败
+            // （尤其发消息失败触发补偿）时购物车原样保留，用户直接重试即可，
+            // 而不是撞上"购物车数据为空，不能下单"。
+            // 清空失败也不该让下单失败（订单已经建好了），所以吞掉异常只记日志 ——
+            // 最坏后果只是购物车里残留已下单的菜品，属可接受降级。
+            try {
+                shoppingCartMapper.deleteByUserId(userId);
+            } catch (Exception e) {
+                log.error("下单成功后清空购物车失败，用户ID: {}，购物车可能残留已下单菜品", userId, e);
+            }
 
             return OrderSubmitVO.builder()
                     .id(order.getId())
@@ -172,8 +206,11 @@ public class OrderServiceImpl implements OrderService {
         }
         orderDetailMapper.insertBatch(orderDetailList);
 
-        // 清空购物车
-        shoppingCartMapper.deleteByUserId(userId);
+        // 注意：这里**故意不清空购物车** —— 清空动作被挪到 submitOrder 里
+        // "订单已提交 + 延时消息已发出"之后（见那边的注释）。
+        // 清购物车是"用户体验状态"而非业务正确性（正确性由订单 + 库存保证）；挪出去之后，
+        // 一旦发消息失败触发补偿，购物车会原样保留，用户可以直接重试，
+        // 而不是撞上"购物车数据为空，不能下单"。
 
         return order;
     }
@@ -262,6 +299,28 @@ public class OrderServiceImpl implements OrderService {
 
         for (Map.Entry<Long, Integer> entry : dishQty.entrySet()) {
             dishMapper.restoreStock(entry.getKey(), entry.getValue());
+        }
+    }
+
+    /**
+     * 延时消息发送失败（发送抛异常，或 broker nack / 路由不到队列）时的本地补偿：
+     * 直接取消订单并归还库存，避免留下"永久待支付、库存永久被占"的孤儿单。
+     *
+     * <p>见 {@link OrderService#compensateDelayMessageFailure}：因为取消本身是幂等的，
+     * 这里"乐观补偿"即使判断有误也是安全的。
+     */
+    @Override
+    public void compensateDelayMessageFailure(Long orderId, String reason) {
+        try {
+            Orders cancelFields = new Orders();
+            cancelFields.setCancelReason(reason);
+            boolean cancelled = cancelOrderAndRestoreStock(orderId, cancelFields);
+            log.info("延时消息发送失败的本地补偿已执行，订单ID: {}, 本次是否真正取消并归还库存: {}",
+                    orderId, cancelled);
+        } catch (Exception e) {
+            // 补偿失败要把现场喊出来（日志 + 监控）：订单仍在"待支付"、库存仍被占，需要人工介入
+            log.error("延时消息发送失败的本地补偿也失败了，订单ID: {}，需人工处理（取消订单并归还库存）",
+                    orderId, e);
         }
     }
 

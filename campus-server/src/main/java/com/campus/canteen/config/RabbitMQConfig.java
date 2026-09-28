@@ -1,6 +1,12 @@
 package com.campus.canteen.config;
 
+import com.campus.canteen.service.OrderService;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.core.*;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.autoconfigure.amqp.RabbitTemplateCustomizer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -8,6 +14,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 @Configuration
+@Slf4j
 public class RabbitMQConfig {
 
     // 原有配置（保留）
@@ -113,5 +120,73 @@ public class RabbitMQConfig {
                 .to(orderDelayedExchange)
                 .with(ORDER_DELAY_ROUTING_KEY)
                 .noargs();
+    }
+
+    // ========== 发布确认：把"消息是否真的进了 broker"从"猜"变成"知道" ==========
+
+    /**
+     * 给 RabbitTemplate 装上发布确认回调。
+     *
+     * <p>为什么需要：{@code convertAndSend} 正常返回**不等于** broker 收到了。没有确认机制时，
+     * 消息在 broker 侧丢失本地完全无感 —— 订单会永久停在"待支付"、库存永久被占。
+     * 开启 {@code spring.rabbitmq.publisher-confirm-type=correlated} 后，
+     * <b>nack</b>（broker 明确说没收）就本地补偿：取消订单 + 归还库存。
+     * 补偿走 {@code OrderService#compensateDelayMessageFailure}，它是幂等的，
+     * 所以"假失败"（其实已进 broker）也不会造成重复归还库存。
+     *
+     * <p>⚠️ <b>不开 returns、也绝不设置 {@code template.setMandatory(true)}</b>（实测踩过，严重）：
+     * {@code order.delayed.exchange} 是 {@code x-delayed-message} 交换机，发布时会报
+     * {@code {"routed":false}}（延迟期间还没有可投递的队列），于是**每一条正常的延时消息都会被
+     * {@code basic.return} 退回**（replyCode=312 NO_ROUTE）。但消息并没有丢 —— 管理 API 实测
+     * 3 秒延时的消息 6 秒后正常落到 {@code order.delay.queue}。所以要是一看 returns 就补偿，
+     * 就会把所有好订单一律误取消。下面这个 returns 回调保留只为留痕，永不参与补偿。
+     *
+     * <p>用 {@link ObjectProvider} 延迟取 OrderService：避免
+     * RabbitTemplate ← RabbitTemplateCustomizer ← OrderService ← RabbitTemplate 的循环依赖。
+     */
+    @Bean
+    public RabbitTemplateCustomizer rabbitPublishConfirmCustomizer(ObjectProvider<OrderService> orderServiceProvider) {
+        return template -> {
+            template.setConfirmCallback((correlationData, ack, cause) -> {
+                if (ack) {
+                    return;
+                }
+                Long orderId = parseOrderId(correlationData);
+                log.error("延时消息未被 broker 确认（nack），cause={}，订单ID={}", cause, orderId);
+                compensate(orderServiceProvider, orderId, "延时消息未被 broker 确认，自动取消");
+            });
+
+            template.setReturnsCallback(returned -> {
+                // 只记录、不补偿：mandatory 关闭后这条回调基本不会触发；
+                // 真触发也说明是拓扑/配置问题，不能据此取消订单（见上方 x-delayed-message 的坑）。
+                log.error("消息被退回（replyCode={}, replyText={}, exchange={}, routingKey={}），订单ID={}",
+                        returned.getReplyCode(), returned.getReplyText(),
+                        returned.getExchange(), returned.getRoutingKey(), parseHeaderOrderId(returned));
+            });
+        };
+    }
+
+    /** 只有带 CorrelationData 的发送（延时消息）才是"发送失败的补偿对象"；其它消息只记日志。 */
+    private void compensate(ObjectProvider<OrderService> provider, Long orderId, String reason) {
+        if (orderId == null) {
+            return;
+        }
+        provider.getObject().compensateDelayMessageFailure(orderId, reason);
+    }
+
+    private static Long parseOrderId(CorrelationData correlationData) {
+        if (correlationData == null || correlationData.getId() == null) {
+            return null;
+        }
+        try {
+            return Long.valueOf(correlationData.getId());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static Long parseHeaderOrderId(ReturnedMessage returned) {
+        Object value = returned.getMessage().getMessageProperties().getHeader("orderId");
+        return value instanceof Number ? ((Number) value).longValue() : null;
     }
 }
